@@ -36,13 +36,23 @@ def load_data(path=None):
 
     Currently this function is left as a TODO for you to implement.
     """
-    # Helpful explicit error rather than returning None
-    # Students should implement the loading logic described above.
-    raise NotImplementedError(
-        "load_data() is not implemented. Please load 'student-mat-mini.csv' (repo root) "
-        "or 'datasets/student-mat-mini.csv' and return a pandas DataFrame. "
-        "See scripts/generate_mini_dataset.py for generating the mini CSV."
-    )
+    if path is None:
+        repo_root = Path(__file__).resolve().parent.parent
+        candidates = ["student-mat-mini.csv", "datasets/student-mat-mini.csv",
+                      "datasets/student-mat.csv", "student-mat.csv"]
+        for p in candidates:
+            if (repo_root / p).exists():
+                path = repo_root / p
+                break
+        else:
+            raise FileNotFoundError(
+                f"No dataset found in {repo_root}. Tried: {', '.join(candidates)}"
+            )
+
+    df = pd.read_csv(path, sep=";")
+    if df.shape[1] == 1:
+        df = pd.read_csv(path)
+    return df
 
 
 # -------------------------
@@ -55,7 +65,11 @@ def summary_stats():
 
     TODO: implement using load_data().
     """
-    raise NotImplementedError("summary_stats() not implemented. Compute mean_G3 and median_absences.")
+    df = load_data()
+    return {
+        "mean_G3": float(df["G3"].mean()),
+        "median_absences": float(df["absences"].median()),
+    }
 
 
 def compute_correlations():
@@ -64,7 +78,7 @@ def compute_correlations():
 
     TODO: implement using load_data().
     """
-    raise NotImplementedError("compute_correlations() not implemented. Return df.corr(numeric_only=True).")
+    return load_data().corr(numeric_only=True)
 
 
 def preprocess_data(df):
@@ -81,7 +95,27 @@ def preprocess_data(df):
 
     NOTE: Tests assert target is exactly (G3 < 10) and will fail if you change it.
     """
-    raise NotImplementedError("preprocess_data(df) not implemented. See docstring for expected contract.")
+    df = df.copy()
+
+    y = (df["G3"] < 10).astype(int)
+
+    X = df.drop(columns=["G1", "G2", "G3", "at_risk"], errors="ignore")
+
+    # Two-level categoricals (yes/no, F/M, ...) become a single 0/1 column;
+    # the second column would only repeat the same information.
+    cat_cols = X.select_dtypes(exclude="number").columns
+    binary = [c for c in cat_cols if X[c].nunique() <= 2]
+    multi = [c for c in cat_cols if c not in binary]
+    X = pd.get_dummies(X, columns=binary, drop_first=True)
+    X = pd.get_dummies(X, columns=multi).astype(float)
+
+    X = X.fillna(X.median()).fillna(0)
+
+    col_min, col_max = X.min(), X.max()
+    X = (X - col_min) / (col_max - col_min).replace(0, 1)
+
+    X["at_risk"] = y.values
+    return X
 
 
 # -------------------------
@@ -100,16 +134,39 @@ def train_gb_pipeline(X_train=None, y_train=None):
     try:
         from sklearn.pipeline import Pipeline
         from sklearn.ensemble import GradientBoostingClassifier
+        from sklearn.compose import ColumnTransformer
+        from sklearn.impute import SimpleImputer
+        from sklearn.preprocessing import OneHotEncoder, MinMaxScaler
     except Exception:
         raise NotImplementedError("sklearn not available in the environment; install dependencies.")
 
-    # Intentionally bare-bones pipeline (not fitted) so students must build preprocessor + fit
-    model = Pipeline([("classifier", GradientBoostingClassifier())])
-    # The correct implementation should construct and include a named "preprocessor"
-    # and call model.fit(X_train, y_train) before returning.
-    raise NotImplementedError(
-        "train_gb_pipeline() not implemented. Build a pipeline with a 'preprocessor' step and fit it."
-    )
+    if X_train is None or y_train is None:
+        df = load_data()
+        y_train = (df["G3"] < 10).astype(int)
+        X_train = df.drop(columns=["G1", "G2", "G3"])
+
+    numeric = Pipeline([
+        ("imputer", SimpleImputer(strategy="median")),
+        ("scaler", MinMaxScaler()),
+    ])
+    categorical = Pipeline([
+        ("imputer", SimpleImputer(strategy="most_frequent")),
+        ("onehot", OneHotEncoder(handle_unknown="ignore")),
+    ])
+    num_cols = X_train.select_dtypes(include="number").columns.tolist()
+    cat_cols = X_train.select_dtypes(exclude="number").columns.tolist()
+
+    preprocessor = ColumnTransformer([
+        ("num", numeric, num_cols),
+        ("cat", categorical, cat_cols),
+    ])
+
+    model = Pipeline([
+        ("preprocessor", preprocessor),
+        ("classifier", GradientBoostingClassifier(random_state=42)),
+    ])
+    model.fit(X_train, y_train)
+    return model
 
 
 # -------------------------
@@ -126,11 +183,52 @@ class DecisionTree:
 
     def fit(self, X, y):
         """Student: implement recursive split building and store in self.tree"""
-        raise NotImplementedError("DecisionTree.fit not implemented (student task)")
+        X = np.asarray(X, dtype=float)
+        y = np.asarray(y).astype(int)
+        self.tree = self._build(X, y, depth=0)
+        return self
+
+    def _gini(self, y):
+        p = np.bincount(y) / len(y)
+        return 1 - np.sum(p ** 2)
+
+    def _build(self, X, y, depth):
+        majority = Counter(y).most_common(1)[0][0]
+        if len(set(y)) == 1 or (self.max_depth is not None and depth >= self.max_depth):
+            return majority
+
+        best_gini, best_split = self._gini(y), None
+        for f in range(X.shape[1]):
+            values = np.unique(X[:, f])
+            for t in (values[:-1] + values[1:]) / 2:
+                left = X[:, f] <= t
+                g = (left.sum() * self._gini(y[left]) +
+                     (~left).sum() * self._gini(y[~left])) / len(y)
+                if g < best_gini:
+                    best_gini, best_split = g, (f, t)
+
+        if best_split is None:
+            return majority
+
+        f, t = best_split
+        left = X[:, f] <= t
+        return (f, t,
+                self._build(X[left], y[left], depth + 1),
+                self._build(X[~left], y[~left], depth + 1))
 
     def predict(self, X):
         """Student: implement prediction traversal using self.tree"""
-        raise NotImplementedError("DecisionTree.predict not implemented (student task)")
+        if self.tree is None:
+            raise NotImplementedError("DecisionTree.predict called before fit(). Call fit(X, y) first.")
+        X = np.asarray(X, dtype=float)
+        preds = []
+        for row in X:
+            node = self.tree
+            while isinstance(node, tuple):
+                f, t, left, right = node
+                node = left if row[f] <= t else right
+            preds.append(node)
+        return np.array(preds)
 
 
 class RandomForest:
@@ -149,8 +247,29 @@ class RandomForest:
 
     def fit(self, X, y):
         """Student: implement bagging + DecisionTree training"""
-        raise NotImplementedError("RandomForest.fit not implemented (student task)")
+        X = np.asarray(X, dtype=float)
+        y = np.asarray(y).astype(int)
+        rng = np.random.RandomState(self.random_state)
+
+        n = len(X)
+        if self.sample_size is None:
+            size = n
+        elif isinstance(self.sample_size, float) and self.sample_size <= 1:
+            size = int(n * self.sample_size)
+        else:
+            size = int(self.sample_size)
+
+        self.trees = []
+        for _ in range(self.n_estimators):
+            idx = rng.choice(n, size=size, replace=True)
+            tree = DecisionTree(max_depth=self.max_depth)
+            tree.fit(X[idx], y[idx])
+            self.trees.append(tree)
+        return self
 
     def predict(self, X):
         """Student: implement majority-vote across self.trees"""
-        raise NotImplementedError("RandomForest.predict not implemented (student task)")
+        if not self.trees:
+            raise NotImplementedError("RandomForest.predict called before fit(). Call fit(X, y) first.")
+        all_preds = np.array([tree.predict(X) for tree in self.trees])
+        return np.array([Counter(col).most_common(1)[0][0] for col in all_preds.T])
